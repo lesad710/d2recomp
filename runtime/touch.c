@@ -1,8 +1,9 @@
 // Touch controls for phones, in the style of Diablo II: Resurrected's mobile-like pad:
 //  - a floating stick on the left: the hero walks where it points (the cursor is held ahead of the hero);
-//  - ATK (left skill) and SK (right skill) on the right, aimed at the nearest monster automatically;
-//  - potions 1-4 above them, small panel keys in the top right corner;
-//  - anything else on the picture is the mouse (tap / drag = left button, long press = right button).
+//  - ATK (left skill) on the right, aimed at the nearest monster automatically;
+//  - potions 1-4 above it, small panel keys in the top right corner;
+//  - the rest of the picture keeps the classic cursor: tap / drag left-clicks, long press right-clicks.
+// Both schemes work at once: the stick walks while the cursor targets monsters, items and UI.
 // Everything is drawn over the picture with a small built-in 5x7 font (no SDL_ttf on Android).
 // The monster list comes straight from the game's memory (Diablo II 1.13c client structures).
 #include "native.h"
@@ -15,8 +16,9 @@
 #define VK_TAB 0x09
 #define VK_ALT 0x12
 #define VK_SHIFT 0x10
+#define PAD_STICK ((SDL_FingerID)-2)  // gamepad drives the virtual stick through the same slot
 
-enum { SP_NONE, SP_KB, SP_ALT, SP_ATK, SP_SKILL };
+enum { SP_NONE, SP_KB, SP_ALT, SP_ATK, SP_RMB };
 typedef struct {
     const char* label;
     int vk;            // key sent while held; 0 = special
@@ -27,19 +29,179 @@ typedef struct {
 } Btn;
 
 static Btn g_btn[] = {
-    {"ATK", 0, SP_ATK, 1}, {"SK", 0, SP_SKILL, 1},
+    {"ATK", 0, SP_ATK, 1},
     {"1", '1', 0, 1}, {"2", '2', 0, 1}, {"3", '3', 0, 1}, {"4", '4', 0, 1},
     {"I", 'I'}, {"C", 'C'}, {"T", 'T'}, {"S", 'S'}, {"TAB", VK_TAB}, {"W", 'W'},
     {"Q", 'Q'}, {"RUN", 'R'}, {"ALT", 0, SP_ALT}, {"ESC", VK_ESC}, {"KB", 0, SP_KB},
+    {"RMB", 0, SP_RMB, 1},  // a real right button: picking up items and casting the right skill
 };
 #define NBTN (int)(sizeof g_btn / sizeof g_btn[0])
 #define CELL_RING NBTN
 #define CELL_KNOB (NBTN + 1)
 #define NCELL (NBTN + 2)
+
+/* Layout edited in the launcher. Positions are screen fractions, sizes are multipliers of the
+ * original per-button size; scale 0 hides a button. The stick itself floats under the finger,
+ * only its activation zone has a fixed centre/size. */
+typedef struct { float x, y, scale; } TouchBtn;
+static const float g_btn_base[NBTN] = {
+    0.25f, 0.10f, 0.10f, 0.10f, 0.10f,
+    0.088f, 0.088f, 0.088f, 0.088f, 0.088f, 0.088f,
+    0.088f, 0.088f, 0.088f, 0.088f, 0.088f, 0.088f,
+};
+static TouchBtn g_touch_btn[NBTN] = {
+    {0.9234f, 0.64f, 1.f}, {0.8018f, 0.40f, 1.f}, {0.8536f, 0.40f, 1.f},
+    {0.9054f, 0.40f, 1.f}, {0.9572f, 0.40f, 1.f},
+    {0.7351f, 0.010f, 1.f}, {0.7793f, 0.010f, 1.f}, {0.8234f, 0.010f, 1.f},
+    {0.8676f, 0.010f, 1.f}, {0.9117f, 0.010f, 1.f}, {0.9559f, 0.010f, 1.f},
+    {0.7351f, 0.108f, 1.f}, {0.7793f, 0.108f, 1.f}, {0.8234f, 0.108f, 1.f},
+    {0.8676f, 0.108f, 1.f}, {0.9117f, 0.108f, 1.f}, {0.9559f, 0.108f, 1.f},
+};
+float g_zone_cx = 0.17f, g_zone_cy = 0.60f, g_zone_hw = 0.22f, g_zone_hh = 0.30f;
+float g_stick_r = 0.15f, g_btn_alpha = 1.f;
+int g_autopick;  // --autopick / D2AUTOPICK: pick up nearby ground items without a tap
+
+static int touch_ok(float v, float lo, float hi) { return v >= lo && v <= hi; }
+
+/* "--touch=<57 floats>" from the visual editor: zone centre, stick radius, zone half-sizes,
+ * opacity, then x/y/scale for every button. Bad input is ignored, defaults stay intact. */
+void touch_set_layout(const char* s) {
+    if (!s) return;
+    float v[6 + 3 * NBTN];
+    const char* p = s;
+    for (int i = 0; i < (int)(sizeof v / sizeof v[0]); ++i) {
+        while (*p == ' ' || *p == ',') ++p;
+        if (!*p) return;
+        char* end;
+        v[i] = strtof(p, &end);
+        if (end == p) return;
+        p = end;
+    }
+    if (!touch_ok(v[0], 0.f, 1.f) || !touch_ok(v[1], 0.f, 1.f) ||
+        !touch_ok(v[2], 0.06f, 0.30f) || !touch_ok(v[3], 0.05f, 0.5f) ||
+        !touch_ok(v[4], 0.05f, 0.5f) || !touch_ok(v[5], 0.2f, 1.f)) return;
+    for (int i = 0; i < NBTN; ++i) {
+        int n = 6 + i * 3;
+        if (!touch_ok(v[n], 0.f, 1.f) || !touch_ok(v[n + 1], 0.f, 1.f) || !touch_ok(v[n + 2], 0.f, 2.f)) return;
+    }
+    g_zone_cx = v[0]; g_zone_cy = v[1]; g_stick_r = v[2];
+    g_zone_hw = v[3]; g_zone_hh = v[4]; g_btn_alpha = v[5];
+    for (int i = 0; i < NBTN; ++i) {
+        int n = 6 + i * 3;
+        g_touch_btn[i].x = v[n]; g_touch_btn[i].y = v[n + 1]; g_touch_btn[i].scale = v[n + 2];
+    }
+}
+
+static void layout(int ww, int wh);  // forward
+
+static int g_edit_mode;
+static int g_edit_sel = -2;  // -2 = stick zone, -1 = none, >=0 button
+static float g_edit_grid = 0.04f;
+static int g_edit_snap = 1;
+static SDL_FingerID g_edit_f = -1;
+static float g_edit_bx[6 + 3 * NBTN]; // backup for cancel
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float snapf(float v) {
+    if (!g_edit_snap || g_edit_grid <= 0.f) return v;
+    return clampf(floorf(v / g_edit_grid + 0.5f) * g_edit_grid, 0.01f, 0.99f);
+}
+
+static void touch_serialize(char* out, int outsz) {
+    int n = 0;
+    n += snprintf(out + n, outsz - n, "%.4f %.4f %.4f %.4f %.4f %.3f",
+        g_zone_cx, g_zone_cy, g_stick_r, g_zone_hw, g_zone_hh, g_btn_alpha);
+    for (int i = 0; i < NBTN && n < outsz - 1; ++i)
+        n += snprintf(out + n, outsz - n, " %.4f %.4f %.4f",
+            g_touch_btn[i].x, g_touch_btn[i].y, g_touch_btn[i].scale);
+}
+
+static void touch_backup_layout(void) {
+    g_edit_bx[0] = g_zone_cx; g_edit_bx[1] = g_zone_cy; g_edit_bx[2] = g_stick_r;
+    g_edit_bx[3] = g_zone_hw; g_edit_bx[4] = g_zone_hh; g_edit_bx[5] = g_btn_alpha;
+    for (int i = 0; i < NBTN; ++i) {
+        int n = 6 + i * 3;
+        g_edit_bx[n] = g_touch_btn[i].x; g_edit_bx[n + 1] = g_touch_btn[i].y; g_edit_bx[n + 2] = g_touch_btn[i].scale;
+    }
+}
+
+static void touch_restore_layout(void) {
+    g_zone_cx = g_edit_bx[0]; g_zone_cy = g_edit_bx[1]; g_stick_r = g_edit_bx[2];
+    g_zone_hw = g_edit_bx[3]; g_zone_hh = g_edit_bx[4]; g_btn_alpha = g_edit_bx[5];
+    for (int i = 0; i < NBTN; ++i) {
+        int n = 6 + i * 3;
+        g_touch_btn[i].x = g_edit_bx[n]; g_touch_btn[i].y = g_edit_bx[n + 1]; g_touch_btn[i].scale = g_edit_bx[n + 2];
+    }
+}
+
+#ifdef __ANDROID__
+#include <jni.h>
+#include <SDL_system.h>
+static void touch_save_prefs(void) {
+    char buf[1024];
+    touch_serialize(buf, (int)sizeof buf);
+    JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
+    jobject act = (jobject)SDL_AndroidGetActivity();
+    if (!env || !act) return;
+    jclass cAct = (*env)->GetObjectClass(env, act);
+    jmethodID mPrefs = (*env)->GetMethodID(env, cAct, "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;");
+    jstring jhub = (*env)->NewStringUTF(env, "hub");
+    jobject prefs = (*env)->CallObjectMethod(env, act, mPrefs, jhub, 0 /*MODE_PRIVATE*/);
+    (*env)->DeleteLocalRef(env, jhub);
+    (*env)->DeleteLocalRef(env, cAct);
+    if (!prefs) { (*env)->DeleteLocalRef(env, act); return; }
+    jclass cPrefs = (*env)->GetObjectClass(env, prefs);
+    jmethodID mEdit = (*env)->GetMethodID(env, cPrefs, "edit", "()Landroid/content/SharedPreferences$Editor;");
+    jobject editor = (*env)->CallObjectMethod(env, prefs, mEdit);
+    (*env)->DeleteLocalRef(env, cPrefs);
+    if (!editor) { (*env)->DeleteLocalRef(env, prefs); (*env)->DeleteLocalRef(env, act); return; }
+    jclass cEd = (*env)->GetObjectClass(env, editor);
+    jmethodID mPut = (*env)->GetMethodID(env, cEd, "putString", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;");
+    jmethodID mApply = (*env)->GetMethodID(env, cEd, "apply", "()V");
+    jstring jkey = (*env)->NewStringUTF(env, "d2_touch_layout");
+    jstring jval = (*env)->NewStringUTF(env, buf);
+    jobject ed2 = (*env)->CallObjectMethod(env, editor, mPut, jkey, jval);
+    (*env)->CallVoidMethod(env, editor, mApply);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (ed2) (*env)->DeleteLocalRef(env, ed2);
+    (*env)->DeleteLocalRef(env, jkey); (*env)->DeleteLocalRef(env, jval);
+    (*env)->DeleteLocalRef(env, cEd); (*env)->DeleteLocalRef(env, editor);
+    (*env)->DeleteLocalRef(env, prefs); (*env)->DeleteLocalRef(env, act);
+}
+#else
+static void touch_save_prefs(void) {}
+#endif
+
 static int g_on = -1;
 static int g_alt_on;
 static int g_ww, g_wh;                // drawable size
 static float g_px, g_py, g_pw, g_ph;  // the picture in drawable pixels
+static SDL_FingerID g_stick_f = -1;
+static float g_sx0, g_sy0, g_sx, g_sy;  // stick centre / finger (drawable pixels)
+static int g_atk;                      // ATK held
+
+static void release_all(void);
+
+static void touch_edit_enter(void) {
+    if (g_edit_mode) return;
+    g_edit_mode = 1;
+    g_edit_sel = -2;
+    g_edit_f = -1;
+    touch_backup_layout();
+    release_all();
+    g_stick_f = -1; g_sx = g_sy = 0.f;
+    g_atk = 0;
+    for (int i = 0; i < NBTN; ++i) g_btn[i].finger = 0;
+}
+
+static void touch_edit_exit(int save) {
+    if (!g_edit_mode) return;
+    if (!save) touch_restore_layout();
+    g_edit_mode = 0;
+    g_edit_f = -1;
+    if (g_ww && g_wh) layout(g_ww, g_wh);
+    if (save) touch_save_prefs();
+}
 
 // ------------------------------------------------------------------ game state (1.13c)
 static u32 r32(u32 a) { return a >= 0x10000 ? rd32(a) : 0; }
@@ -132,6 +294,10 @@ static u32 snap_near(int gx, int gy, float r, int* sx, int* sy) {
                 if (m == 0 || m == 12 || !(md = r32(u + 0x14)) || !(ms = r32(md)) || !(r32(ms + 0xC) & 0x300)) continue;
                 if (!unit_xy(u, &x, &y)) continue;
                 lift = 30;
+            } else if (type == 2) {  // object: shrine, statue, chest, waypoint, portal - aim at its middle
+                if (!(p = r32(u + 0x2C))) continue;
+                x = (float)r32(p + 0xC); y = (float)r32(p + 0x10);
+                lift = 28;
             } else continue;
             float dx = x - hx, dy = y - hy;
             float px = hero_sx() + (dx - dy) * 16.f, py = hero_sy() + (dx + dy) * 8.f - lift;
@@ -313,29 +479,25 @@ static void layout(int ww, int wh) {
     g_pw = g_view.w * s; g_ph = g_view.h * s;
     g_px = (ww - g_pw) / 2; g_py = (wh - g_ph) / 2;
     float H = (float)wh, R = (float)ww;
-    place(&g_btn[0], R - 0.17f * H, 0.64f * H, 0.25f * H);   // ATK
-    place(&g_btn[1], R - 0.42f * H, 0.74f * H, 0.17f * H);   // SK
-    for (int i = 0; i < 4; ++i)                               // potions
-        place(&g_btn[2 + i], R - 0.44f * H + i * 0.115f * H, 0.40f * H, 0.10f * H);
-    float sz = 0.088f * H, gap = 0.01f * H;
-    for (int i = 6; i < NBTN; ++i) {                          // panel keys: two rows in the top right corner
-        int k = i - 6, row = k / 6, col = k % 6;
-        g_btn[i].x = R - 6 * (sz + gap) + col * (sz + gap);
-        g_btn[i].y = gap + row * (sz + gap);
-        g_btn[i].w = g_btn[i].h = sz;
+    for (int i = 0; i < NBTN; ++i) {
+        float d = g_btn_base[i] * H * g_touch_btn[i].scale;
+        if (d <= 0.f) {  // hidden in the editor
+            g_btn[i].x = g_btn[i].y = -1e6f;
+            g_btn[i].w = g_btn[i].h = 0.f;
+        } else {
+            place(&g_btn[i], g_touch_btn[i].x * R, g_touch_btn[i].y * H, d);
+        }
     }
 }
 
 // ------------------------------------------------------------------ the stick and the mouse
-static SDL_FingerID g_stick_f = -1;
+static SDL_GameController* g_pad;  // declared here so touch_draw can show the stick it drives
+static int g_pad_hidden;           // pad connected: the on-screen buttons hide until the player touches the glass
 static int g_stick_new;                // the stick was just touched: order at once
-static float g_sx0, g_sy0, g_sx, g_sy;  // stick centre / finger (drawable pixels)
 static float g_dirx = 1, g_diry = 0;   // last walking direction (unit vector)
 static int g_lb, g_rb, g_shift;        // buttons this layer holds down
 static int g_mx, g_my;
-static u32 g_target;                   // unit ATK/SK is held on
-static int g_atk, g_skill;             // ATK / SK held
-static int g_sk_pick;                  // this SK press went to an item / NPC instead of the skill
+static u32 g_target;                   // unit ATK is held on
 
 static void mouse_to(int x, int y) {
     if (x < 0) x = 0;
@@ -353,14 +515,80 @@ static void button(int which, int down) {  // 1 left, 2 right
 }
 static void shift(int down) { if (g_shift != down) { g_shift = down; input_key(VK_SHIFT, down); } }
 
-static float stick_r(void) { return g_wh * 0.15f; }
-// below 0.78: the skill list pops up there
-static int stick_zone(float x, float y) { (void)x; (void)y; return 0; }  // the stick is gone (user: tap to walk)
+#define STICK_REACH 3.f   // subtiles ahead the stick walks to (9, then 4, overshot: the hero kept going after a short push)
+#define STICK_RENEW 1.f   // subtiles left to that point when the next order goes out (keeps the walk smooth)
+static float stick_r(void) { return g_wh ? g_wh * g_stick_r : 100.f; }  // the pad's stick works without a touch layout
+static int in_game(void);
+static void to_game(float x, float y, int* gx, int* gy);
+static int game_ui_zone(int gx, int gy);
+// The activation zone for the floating walk stick; its centre and half-sizes come from the editor.
+static int stick_zone(float x, float y) {
+    if (!in_game()) return 0;
+    float cx = g_zone_cx * g_ww, cy = g_zone_cy * g_wh;
+    float hw = g_zone_hw * g_ww, hh = g_zone_hh * g_wh;
+    if (x < cx - hw || x > cx + hw || y < cy - hh || y > cy + hh) return 0;
+    int gx, gy;
+    to_game(x, y, &gx, &gy);
+    return !game_ui_zone(gx, gy);
+}
 
 // in the menus (no hero yet) the pad is hidden and every touch is the mouse
 static int in_game(void) { return player() != 0; }
-static int menu_btn(const Btn* b) { return b->special == SP_KB || b->vk == VK_ESC; }  // usable in the menus too
+static int menu_btn(const Btn* b) { return b->special == SP_KB || b->special == SP_RMB || b->vk == VK_ESC; }  // usable in the menus too
 static int btn_live(const Btn* b) { return in_game() || menu_btn(b); }
+
+static float gear_size(void);
+static void draw_cell(int cell, float cx, float cy, float size, float r, float g, float b, float a, int ww, int wh) {
+    float x = cx - size, y = cy - size, d = size * 2.f;
+    glUniform4f(u_tint, r, g, b, a);
+    glUniform4f(u_rect, -1.f + 2.f * x / ww, 1.f - 2.f * y / wh, 2.f * d / ww, 2.f * d / wh);
+    glUniform4f(u_uv, (float)cell / NCELL, 0.f, 1.f / NCELL, 1.f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static void draw_edit_overlay(int ww, int wh) {
+    float H = (float)wh, W = (float)ww;
+    // dim full screen using a dark button cell stretched (reuse cell 5 "I" as dark-ish bg)
+    glUniform4f(u_tint, 0.05f, 0.05f, 0.07f, 0.55f);
+    glUniform4f(u_rect, -1.f, 1.f, 2.f, 2.f);
+    glUniform4f(u_uv, (float)5 / NCELL, 0.f, 1.f / NCELL, 1.f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // stick zone
+    float zcx = g_zone_cx * W, zcy = g_zone_cy * H;
+    float sr = stick_r();
+    float za = (g_edit_sel == -2) ? 1.0f : 0.55f;
+    draw_cell(CELL_RING, zcx, zcy, sr, 1.f, 1.f, za > 0.8f ? 0.8f : 1.f, 0.75f, ww, wh);
+    draw_cell(CELL_KNOB, zcx, zcy, sr * 0.42f, 1.f, 1.f, 1.f, 0.9f, ww, wh);
+
+    // all buttons (including hidden) as draggable elements
+    for (int i = 0; i < NBTN; ++i) {
+        float d = g_btn_base[i] * H * (g_touch_btn[i].scale > 0.001f ? g_touch_btn[i].scale : 1.f);
+        float cx = g_touch_btn[i].x * W, cy = g_touch_btn[i].y * H;
+        int sel = (g_edit_sel == i);
+        int hidden = g_touch_btn[i].scale <= 0.001f;
+        float a = hidden ? 0.25f : (sel ? 1.f : 0.85f);
+        float tint = sel ? 1.35f : 1.f;
+        draw_cell(i, cx, cy, d / 2.f, tint, tint, sel ? 0.7f : 1.f, a, ww, wh);
+        if (sel) draw_cell(CELL_RING, cx, cy, d * 0.62f, 1.f, 0.9f, 0.3f, 0.35f, ww, wh);
+    }
+
+    // UI controls: save (top-right, green), cancel (top-left, red), reset (bottom-left), grid (bottom-right)
+    float bsz = H * 0.038f, pad = H * 0.015f;
+    // cancel = ESC cell tinted red
+    draw_cell(14 /*ESC*/, pad + bsz, pad + bsz, bsz, 1.2f, 0.5f, 0.5f, 0.95f, ww, wh);
+    // save = C cell tinted green (C looks like confirm-ish enough in position; reuse index 6)
+    draw_cell(6 /*C*/, W - pad - bsz, pad + bsz, bsz, 0.5f, 1.3f, 0.5f, 0.95f, ww, wh);
+    // reset = I cell tinted orange (reuse index 5)
+    draw_cell(5 /*I*/, pad + bsz, H - pad - bsz, bsz, 1.3f, 0.9f, 0.4f, 0.9f, ww, wh);
+    // grid step indicator: show "2","4" or use "1"? 2->cell1? labels: idx1="1",idx2="2",idx3="3",idx4="4"
+    int gcell = 2; // "2"
+    if (g_edit_grid < 0.025f) gcell = 2; // 2%
+    else if (g_edit_grid < 0.045f) gcell = 4; // 4%
+    else gcell = 3; // 5% shown as "3"? no direct 5 cell, use 4 cell and different tint? better use 1/2/4 labels: 0.02->2, 0.04->4, 0.05->1? approximate
+    if (g_edit_grid > 0.045f) gcell = 1; // show "1"? actually 5%; close enough. better: 2%->2,4%->4,5%->3? no 5. use 2,4,1.
+    draw_cell(gcell, W - pad - bsz, H - pad - bsz, bsz, 0.7f, 0.9f, 1.3f, 0.95f, ww, wh);
+}
 
 void touch_draw(int ww, int wh) {
     if (g_on <= 0) return;
@@ -376,15 +604,49 @@ void touch_draw(int ww, int wh) {
     glBindTexture(GL_TEXTURE_2D, g_tex);
     glUniform1i(glGetUniformLocation(g_prog, "s"), 0);
     glBindVertexArray(g_vao);
+
+    if (g_edit_mode) {
+        draw_edit_overlay(ww, wh);
+        glDisable(GL_BLEND);
+        return;
+    }
+
     for (int i = 0; i < NBTN; ++i) {
         Btn* b = &g_btn[i];
-        if (menus && !menu_btn(b)) continue;
-        int lit = b->finger || (b->special == SP_ALT && g_alt_on) || (b->special == SP_KB && SDL_IsTextInputActive());
-        float a = i < 6 ? 0.75f : 0.6f;
+        if (g_pad_hidden || b->w <= 0.f || (menus && !menu_btn(b))) continue;
+        int lit = b->finger || (b->special == SP_ALT && g_alt_on) || (b->special == SP_RMB && g_rb)
+            || (b->special == SP_KB && SDL_IsTextInputActive());
+        float a = (i < 5 ? 0.75f : 0.6f) * g_btn_alpha;
         glUniform4f(u_tint, lit ? 1.4f : 1.f, lit ? 1.25f : 1.f, lit ? 0.9f : 1.f, lit ? 1.f : a);
         glUniform4f(u_rect, -1.f + 2.f * b->x / ww, 1.f - 2.f * b->y / wh, 2.f * b->w / ww, 2.f * b->h / wh);
         glUniform4f(u_uv, (float)i / NCELL, 0.f, 1.f / NCELL, 1.f);
         glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    if (!menus && g_stick_f != -1) {
+        // The stick is floating: it appears under the finger (or at the zone centre for a pad)
+        // and disappears as soon as it is released. It must never park in a corner or freeze.
+        float sr = stick_r(), kr = sr * 0.42f;
+        float cx0 = g_stick_f == PAD_STICK ? g_zone_cx * ww : g_sx0;
+        float cy0 = g_stick_f == PAD_STICK ? g_zone_cy * wh : g_sy0;
+        float dx = g_stick_f == PAD_STICK ? g_sx : g_sx - g_sx0;
+        float dy = g_stick_f == PAD_STICK ? g_sy : g_sy - g_sy0;
+        glUniform4f(u_tint, 1.f, 1.f, 1.f, 0.9f);
+        glUniform4f(u_rect, -1.f + 2.f * (cx0 - sr) / ww, 1.f - 2.f * (cy0 - sr) / wh,
+            4.f * sr / ww, 4.f * sr / wh);
+        glUniform4f(u_uv, (float)CELL_RING / NCELL, 0.f, 1.f / NCELL, 1.f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        float kx = cx0 + dx, ky = cy0 + dy;
+        glUniform4f(u_tint, 1.f, 1.f, 1.f, 1.f);
+        glUniform4f(u_rect, -1.f + 2.f * (kx - kr) / ww, 1.f - 2.f * (ky - kr) / wh,
+            4.f * kr / ww, 4.f * kr / wh);
+        glUniform4f(u_uv, (float)CELL_KNOB / NCELL, 0.f, 1.f / NCELL, 1.f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    // gear button (in-game) to open layout editor
+    if (!menus && in_game() && !g_pad_hidden) {
+        float sz = gear_size() * 0.5f, gx = gear_size() * 0.55f, gy = gear_size() * 0.55f;
+        draw_cell(CELL_RING, gx, gy, sz, 0.9f, 0.85f, 0.7f, 0.55f, ww, wh);
+        draw_cell(CELL_KNOB, gx, gy, sz * 0.45f, 1.f, 0.95f, 0.8f, 0.7f, ww, wh);
     }
     if (menus) { glDisable(GL_BLEND); return; }
     if (g_aim_all > 0) {  // tests: mark the auto-aim target and the hero
@@ -425,6 +687,65 @@ static void to_game(float x, float y, int* gx, int* gy) {
     if (*gy >= g_view.h) *gy = g_view.h - 1;
 }
 
+// --autopick: when the hero is idle, walk to the nearest ground item and click it. It never fights
+// the player's own gesture (stick, cursor, ATK) and never acts while a panel or a skill is up.
+static u32 g_autopick_last, g_autopick_at;
+static void auto_pick_tick(void) {
+    if (!g_autopick || !in_game() || panel_open() || hero_busy()) return;
+    if (g_atk || g_stick_f != -1 || g_game_finger != -1 || g_snap || g_right) return;
+    u32 now = SDL_GetTicks();
+    if (now - g_autopick_at < 300u) return;
+    u32 pl = player();
+    float hx, hy;
+    if (!pl || !unit_xy(pl, &hx, &hy)) return;
+    u32 room = r32(r32(pl + 0x2C) + 0x1C);
+    if (!room) return;
+    u32 near = r32(room), n = r32(room + 0x24);
+    if (!near || n > 64) return;
+    float best_d = 64.f, bx = 0.f, by = 0.f;  // search radius: 8 subtiles
+    u32 best_u = 0;
+    int bsx = 0, bsy = 0;
+    for (u32 k = 0; k < n; ++k) {
+        u32 rm = r32(near + 4 * k);
+        int guard = 0;
+        for (u32 u = r32(rm + 0x74); u && guard < 512; u = r32(u + 0xE8), ++guard) {
+            if (r32(u) != 4) continue;  // UNIT_ITEM
+            u32 m = r32(u + 0x10), p;
+            if ((m != 3 && m != 5) || !(p = r32(u + 0x2C))) continue;
+            float x = (float)r32(p + 0xC), y = (float)r32(p + 0x10);
+            float dx = x - hx, dy = y - hy, d = dx * dx + dy * dy;
+            if (d >= best_d) continue;
+            float px = hero_sx() + (dx - dy) * 16.f;
+            float py = hero_sy() + (dx + dy) * 8.f - 4.f;
+            if (px < 8 || px > g_view.w - 8 || py < 40 || py > g_view.h - 60) continue;
+            best_d = d; best_u = u; bx = x; by = y; bsx = (int)px; bsy = (int)py;
+        }
+    }
+    if (!best_u || (best_u == g_autopick_last && now - g_autopick_at < 1500u)) return;
+    if (best_d > 4.f) {  // more than two subtiles away: walk there first
+        if (walk_to(bx, by, 0)) g_autopick_at = now;
+        return;
+    }
+    mouse_to(bsx, bsy);
+    g_snx = bsx; g_sny = bsy; g_snap = 1; g_snap_up = 1; g_snap_ms = now;  // let the hover land first
+    g_autopick_last = best_u;
+    g_autopick_at = now;
+}
+
+// The game's own bottom control panel (about a quarter of the screen) and the wide HUD ends. A tap there
+// belongs to the UI: consume it instead of starting a run. 48 game pixels was too small - the drawn
+// inventory button sits above it, so a finger there started walking toward the button.
+static int game_ui_zone(int gx, int gy) { (void)gx; return gy >= g_view.h - g_view.h * 0.25f; }
+
+/* Re-path to the hero's own tile to cancel a queued walk. The old code also injected the game's 'S'
+ * Stop hotkey here, so releasing the stick - and even a quick world tap - reset the hero's current
+ * action. S stays available on the visible button only; the stick uses this silent game-native stop. */
+static void stop_hero(void) {
+    u32 pl = player();
+    float hx, hy;
+    if (pl && unit_xy(pl, &hx, &hy)) walk_to(hx, hy, 0);
+}
+
 static void release_all(void) {
     button(1, 0); button(2, 0); shift(0);
     g_target = 0;
@@ -437,29 +758,107 @@ static void drop_game_finger(void) {
 }
 
 static void press(Btn* b, int down) {
-    if (b->special == SP_SKILL && down && in_game()) {  // SK: the nearest item / NPC on the screen first
-        int sx, sy;
-        u32 u = snap_near((int)hero_sx(), (int)hero_sy(), 2000.f, &sx, &sy);
-        if (u) {
-            if (getenv("D2SNAPLOG")) LOG("touch: SK on unit type %u id %u", r32(u), r32(u + 0xC));
-            drop_game_finger();
-            release_all();
-            act(6, r32(u), r32(u + 0xC));  // the left-click action on that unit: walk there, then talk / pick up
-            g_sk_pick = 1;  // its release must not stop a skill it never started
-            return;
-        }
-    }
-    if (b->special == SP_SKILL && !down && g_sk_pick) { g_sk_pick = 0; return; }
-    if (b->special == SP_ATK || b->special == SP_SKILL) {
-        if (b->special == SP_ATK) g_atk = down; else g_skill = down;
+    if (b->special == SP_ATK) {
+        g_atk = down;
         if (down) drop_game_finger();
         release_all();  // the next tick aims afresh
         return;
     }
+    if (b->special == SP_RMB) {
+        // A dedicated RMB, not a long press: a long press is easy to trigger while walking and
+        // the hero then keeps running past the item it was supposed to pick up.
+        if (down) { drop_game_finger(); release_all(); }
+        button(2, down);
+        return;
+    }
     if (b->vk) { input_key(b->vk, down); return; }
-    if (!down) return;
+    if (!down && b->special != SP_ALT) return;
     if (b->special == SP_KB) { if (SDL_IsTextInputActive()) SDL_StopTextInput(); else SDL_StartTextInput(); }
-    if (b->special == SP_ALT) { g_alt_on ^= 1; input_key(VK_ALT, g_alt_on); }
+    /* ALT was a toggle: after a Back/Esc gesture the game left item-label mode while our
+     * g_alt_on stayed set, so the button looked held but labels were gone and the menu did
+     * not open until a second Back. A real hold (plus touch_release_alt) keeps both in sync. */
+    if (b->special == SP_ALT) { g_alt_on = down; input_key(VK_ALT, g_alt_on); }
+}
+
+// Esc/Back clears the game's item-label mode; drop our ALT state with it so the next Esc opens
+// the menu instead of being swallowed by a phantom ALT (the report: "Alt hangs after a back swipe").
+void touch_release_alt(void) {
+    if (!g_alt_on) return;
+    g_alt_on = 0;
+    input_key(VK_ALT, 0);
+}
+
+// ------------------------------------------------------------------ in-game layout editor
+static float gear_size(void) { return g_wh * 0.065f; }
+static int gear_hit(float x, float y) {
+    float sz = gear_size(), gx = sz * 0.55f, gy = sz * 0.55f;
+    return x >= gx - sz*0.6f && x <= gx + sz*0.6f && y >= gy - sz*0.6f && y <= gy + sz*0.6f;
+}
+static int edit_hit_rect(float x, float y, float rx, float ry, float rw, float rh) {
+    return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+}
+static int edit_pick(float nx, float ny) {
+    // nx,ny in [0,1] screen coords
+    int best = -1;
+    float bd = 1e9f;
+    for (int i = 0; i < NBTN; ++i) {
+        float d = hypotf(nx - g_touch_btn[i].x, ny - g_touch_btn[i].y);
+        if (d < 0.06f && d < bd) { bd = d; best = i; }
+    }
+    if (best >= 0) return best;
+    float ds = hypotf(nx - g_zone_cx, ny - g_zone_cy);
+    if (ds < fmaxf(g_stick_r * 0.8f, 0.08f)) return -2;
+    return -1;
+}
+
+static int touch_edit_event(const SDL_Event* e) {
+    float x = e->tfinger.x * g_ww, y = e->tfinger.y * g_wh;
+    SDL_FingerID f = e->tfinger.fingerId;
+    float H = (float)g_wh, W = (float)g_ww;
+    float bsz = H * 0.075f, pad = H * 0.015f;
+    // UI buttons in edit mode
+    float cancel_x = pad, cancel_y = pad;
+    float save_x = W - pad - bsz, save_y = pad;
+    float grid_x = W - pad - bsz, grid_y = H - pad - bsz;
+    float reset_x = pad, reset_y = H - pad - bsz;
+
+    if (e->type == SDL_FINGERDOWN) {
+        if (edit_hit_rect(x, y, save_x, save_y, bsz, bsz)) { touch_edit_exit(1); return 1; }
+        if (edit_hit_rect(x, y, cancel_x, cancel_y, bsz, bsz)) { touch_edit_exit(0); return 1; }
+        if (edit_hit_rect(x, y, reset_x, reset_y, bsz, bsz)) {
+            // reset to phone-friendly defaults (same as TouchSettingsActivity.defaults)
+            g_zone_cx = 0.18f; g_zone_cy = 0.64f; g_stick_r = 0.14f;
+            g_zone_hw = 0.20f; g_zone_hh = 0.32f; g_btn_alpha = 0.92f;
+            float bx[NBTN] = {0.88f,0.76f,0.76f,0.76f,0.84f,0.56f,0.64f,0.72f,0.80f,0.88f,0.96f,0.56f,0.64f,0.72f,0.80f,0.88f,0.94f};
+            float by[NBTN] = {0.76f,0.82f,0.68f,0.54f,0.46f,0.08f,0.08f,0.08f,0.08f,0.08f,0.08f,0.18f,0.18f,0.18f,0.18f,0.18f,0.58f};
+            for (int i = 0; i < NBTN; ++i) { g_touch_btn[i].x = bx[i]; g_touch_btn[i].y = by[i]; g_touch_btn[i].scale = (i==16)?0.95f:1.f; }
+            if (g_ww && g_wh) layout(g_ww, g_wh);
+            return 1;
+        }
+        if (edit_hit_rect(x, y, grid_x, grid_y, bsz, bsz)) {
+            if (g_edit_grid < 0.025f) g_edit_grid = 0.04f;
+            else if (g_edit_grid < 0.045f) g_edit_grid = 0.05f;
+            else g_edit_grid = 0.02f;
+            g_edit_snap = 1;
+            return 1;
+        }
+        float nx = clampf(x / W, 0.01f, 0.99f), ny = clampf(y / H, 0.01f, 0.99f);
+        g_edit_sel = edit_pick(nx, ny);
+        g_edit_f = f;
+        if (g_edit_sel == -2) { g_zone_cx = snapf(nx); g_zone_cy = snapf(ny); }
+        else if (g_edit_sel >= 0) { g_touch_btn[g_edit_sel].x = snapf(nx); g_touch_btn[g_edit_sel].y = snapf(ny); }
+        if (g_ww && g_wh) layout(g_ww, g_wh);
+        return 1;
+    }
+    if (e->type == SDL_FINGERMOTION && f == g_edit_f) {
+        float nx = snapf(clampf(x / W, 0.01f, 0.99f)), ny = snapf(clampf(y / H, 0.01f, 0.99f));
+        if (g_edit_sel == -2) { g_zone_cx = nx; g_zone_cy = ny; }
+        else if (g_edit_sel >= 0) { g_touch_btn[g_edit_sel].x = nx; g_touch_btn[g_edit_sel].y = ny; }
+        if (g_ww && g_wh) layout(g_ww, g_wh);
+        return 1;
+    }
+    if (e->type == SDL_FINGERUP && f == g_edit_f) { g_edit_f = -1; return 1; }
+    return 1;
 }
 
 // Returns 1 when the event was a touch (handled here).
@@ -468,11 +867,19 @@ int touch_event(const SDL_Event* e) {
     if (g_on <= 0 || !g_ww) return 1;
     float x = e->tfinger.x * g_ww, y = e->tfinger.y * g_wh;
     SDL_FingerID f = e->tfinger.fingerId;
+    if (g_edit_mode) return touch_edit_event(e);
     if (e->type == SDL_FINGERDOWN) {
+        if (in_game() && gear_hit(x, y)) { touch_edit_enter(); return 1; }
+        if (g_pad_hidden) {  // first touch only brings the buttons back; it must not press one
+            g_pad_hidden = 0;
+            return 1;
+        }
         for (int i = 0; i < NBTN; ++i) {
             Btn* b = &g_btn[i];
             if (!btn_live(b)) continue;
-            float pad = b->round ? b->w * 0.1f : 0;
+            /* A fat finger must hit the labelled button even a few millimetres off: 10% was too tight,
+             * a tap beside «I» fell through to the world and started a run. */
+            float pad = b->w * 0.3f;
             if (x >= b->x - pad && x < b->x + b->w + pad && y >= b->y - pad && y < b->y + b->h + pad) {
                 b->finger = (int)f + 1;
                 press(b, 1);
@@ -486,15 +893,16 @@ int touch_event(const SDL_Event* e) {
             drop_game_finger();
             return 1;
         }
-        if (g_game_finger != -1 || g_stick_f != -1 || g_atk || g_skill) return 1;  // one thing drives the mouse
-        g_game_finger = f;
+        if (g_game_finger != -1 || g_stick_f != -1 || g_atk) return 1;  // one thing drives the mouse
         g_down_ms = SDL_GetTicks();
         g_down_x = x; g_down_y = y;
-        g_moved = 0;
+        g_moved = 0; g_right = 0;
         int gx, gy;
         to_game(x, y, &gx, &gy);
-        g_right = 0;
-        if (snap_target(gx, gy, &g_snx, &g_sny)) {
+        /* Classic cursor control: the whole picture outside the stick and the virtual buttons is
+         * the mouse again. Panels, the HUD and the menus take real clicks, just like on the PC. */
+        g_game_finger = f;
+        if (in_game() && snap_target(gx, gy, &g_snx, &g_sny)) {
             if (getenv("D2SNAPLOG")) LOG("touch: tap %d,%d snapped to %d,%d", gx, gy, g_snx, g_sny);
             mouse_to(g_snx, g_sny);
             g_snap = 1; g_snap_up = 0; g_snap_ms = g_down_ms;
@@ -508,9 +916,9 @@ int touch_event(const SDL_Event* e) {
         for (int i = 0; i < NBTN; ++i)
             if (g_btn[i].finger == (int)f + 1) { g_btn[i].finger = 0; press(&g_btn[i], 0); return 1; }
         if (f == g_stick_f) {
-            g_stick_f = -1;
-            { u32 pl = player(); float hx, hy; if (pl && unit_xy(pl, &hx, &hy)) walk_to(hx, hy, 0); }  // stop here
-            if (!g_atk && !g_skill) release_all();
+            g_stick_f = -1; g_sx = g_sy = 0.f;
+            if (f != PAD_STICK) stop_hero();
+            if (!g_atk) release_all();
             return 1;
         }
         if (f == g_game_finger && g_snap) { g_snap_up = 1; g_game_finger = -1; return 1; }  // touch_tick releases
@@ -551,6 +959,113 @@ static void auto_keyboard(void) {
     else if (!edit && opened) { if (SDL_IsTextInputActive()) SDL_StopTextInput(); opened = 0; }
 }
 
+
+// ------------------------------------------------------------------ gamepad
+// SDL game controllers (Android and PC): the left stick walks the way the old touch stick did, the right one moves
+// the cursor; buttons press the touch pad's own buttons, so ATK / potions / keys behave the same.
+//   A ATK (in menus and open panels: left click)   B Esc   Y inventory
+//   RT / LT left / right click at the cursor   d-pad potions 1-4   LB character   RB skill tree   Back automap
+//   Start Esc   left stick click run / walk   right stick click Alt (item names)
+#define PAD_DEAD 0.25f               // stick deflection below this is rest (worn sticks drift)
+#define PAD_CURSOR 450.f             // game pixels per second at full deflection, speed 1 (900 was too twitchy)
+float g_pad_speed = 1.f;             // cursor sensitivity, the launcher's slider (--padspeed=0.25..3)
+static float g_pad_ax[4];  // left x, y, right x, y in -1..1
+static int g_pad_click;    // the button A is a left click this press (menus / panels), not ATK
+
+static Btn* btn(const char* label) {
+    for (int i = 0; i < NBTN; ++i) if (!strcmp(g_btn[i].label, label)) return &g_btn[i];
+    return NULL;
+}
+static void pad_press(const char* label, int down) { Btn* b = btn(label); if (b) press(b, down); }
+
+int pad_event(const SDL_Event* e) {
+    switch (e->type) {
+        case SDL_CONTROLLERDEVICEADDED:
+            if (!g_pad && SDL_IsGameController(e->cdevice.which)) {
+                g_pad = SDL_GameControllerOpen(e->cdevice.which);
+                if (g_pad) g_pad_hidden = 1;  // the gamepad takes over the buttons until a finger returns
+                LOG("pad: %s", g_pad ? SDL_GameControllerName(g_pad) : SDL_GetError());
+            }
+            return 1;
+        case SDL_CONTROLLERDEVICEREMOVED:
+            if (g_pad && e->cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad))) {
+                SDL_GameControllerClose(g_pad);
+                g_pad = NULL;
+                g_pad_hidden = 0;
+                memset(g_pad_ax, 0, sizeof g_pad_ax);
+                if (g_stick_f == PAD_STICK) g_stick_f = -1;
+                g_sx = g_sy = 0.f;
+                g_atk = 0;
+                release_all();
+            }
+            return 1;
+        case SDL_CONTROLLERAXISMOTION: {
+            float v = e->caxis.value / 32767.f;
+            int a = e->caxis.axis;
+            if (a <= SDL_CONTROLLER_AXIS_RIGHTY) { g_pad_ax[a] = v; return 1; }
+            int down = v > 0.5f, *held = a == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? &g_rb : &g_lb;
+            if (down != *held) { drop_game_finger(); button(a == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 2 : 1, down); }
+            return 1;
+        }
+        case SDL_CONTROLLERBUTTONDOWN:
+        case SDL_CONTROLLERBUTTONUP: {
+            int down = e->type == SDL_CONTROLLERBUTTONDOWN;
+            switch (e->cbutton.button) {
+                case SDL_CONTROLLER_BUTTON_A:
+                    if (down) g_pad_click = !in_game() || panel_open();
+                    if (g_pad_click) { drop_game_finger(); button(1, down); }
+                    else pad_press("ATK", down);
+                    break;
+                case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_START: pad_press("ESC", down); break;
+                case SDL_CONTROLLER_BUTTON_Y: pad_press("I", down); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_UP: pad_press("1", down); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: pad_press("2", down); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_DOWN: pad_press("3", down); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_LEFT: pad_press("4", down); break;
+                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pad_press("C", down); break;
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: pad_press("T", down); break;
+                case SDL_CONTROLLER_BUTTON_BACK: pad_press("TAB", down); break;
+                case SDL_CONTROLLER_BUTTON_LEFTSTICK: pad_press("RUN", down); break;
+                case SDL_CONTROLLER_BUTTON_RIGHTSTICK: pad_press("ALT", down); break;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Every tick: the right stick (and in the menus the left one) moves the cursor; in a game the left stick walks.
+static void pad_tick(void) {
+    if (!g_pad) return;
+    static u32 last;
+    u32 now = SDL_GetTicks();
+    float dt = last ? (now - last) / 1000.f : 0;
+    last = now;
+    float cx = g_pad_ax[2], cy = g_pad_ax[3];
+    int game = in_game();
+    if (!game && fabsf(g_pad_ax[0]) + fabsf(g_pad_ax[1]) > fabsf(cx) + fabsf(cy)) { cx = g_pad_ax[0]; cy = g_pad_ax[1]; }
+    float m = sqrtf(cx * cx + cy * cy);
+    if (m > PAD_DEAD) {
+        float k = (m - PAD_DEAD) / (1 - PAD_DEAD), sp = PAD_CURSOR * g_pad_speed * k * k / m * dt;  // squared: fine aim near rest
+        static float fx, fy;  // sub-pixel remainder
+        fx += cx * sp; fy += cy * sp;
+        int dx = (int)fx, dy = (int)fy;
+        fx -= dx; fy -= dy;
+        if (dx || dy) mouse_to(g_mx + dx, g_my + dy);
+    }
+    float lx = g_pad_ax[0], ly = g_pad_ax[1], lm = sqrtf(lx * lx + ly * ly);
+    // The gamepad stick drives the same virtual stick as a finger; the cursor is independent.
+    if (game && lm > PAD_DEAD && (g_stick_f == -1 || g_stick_f == PAD_STICK)) {
+        if (g_stick_f == -1) { g_stick_f = PAD_STICK; g_stick_new = 1; drop_game_finger(); }
+        g_sx0 = g_sy0 = 0;
+        g_sx = lx / (lm > 1 ? lm : 1) * stick_r(); g_sy = ly / (lm > 1 ? lm : 1) * stick_r();
+    } else if (g_stick_f == PAD_STICK && lm <= PAD_DEAD) {
+        g_stick_f = -1; g_sx = g_sy = 0.f;
+        stop_hero();
+        if (!g_atk) release_all();
+    }
+}
+
 int touch_enabled(void) {
     if (g_on < 0) {
 #ifdef __ANDROID__
@@ -562,23 +1077,26 @@ int touch_enabled(void) {
     return g_on;
 }
 
-// Every few ms from the message pump: the stick walks, ATK / SK follow their target, long presses.
+// Every few ms from the message pump: the stick walks, ATK follows its target, long presses.
 void touch_tick(void) {
-    if (!touch_enabled()) return;
-    auto_keyboard();
-    if (!g_ww) return;
+    if (g_edit_mode) return;
+    pad_tick();
+    if (!touch_enabled() && !g_pad) return;
+    if (touch_enabled()) auto_keyboard();
+    if (!g_ww && !g_pad) return;
     if (g_snap) {  // a snapped tap: hover, button down, and up once the finger has lifted
         u32 now = SDL_GetTicks();
         if (g_snap == 1 && now - g_snap_ms >= SNAP_HOVER_MS) { input_mouse(g_snx, g_sny, 1, 1); g_snap = 2; g_snap_ms = now; }
         else if (g_snap == 2 && g_snap_up && now - g_snap_ms >= SNAP_HOVER_MS) { input_mouse(g_snx, g_sny, 1, 0); g_snap = 0; }
     }
-    if (!in_game() && (g_stick_f != -1 || g_atk || g_skill)) {  // the game ended under a held pad
-        g_stick_f = -1; g_atk = g_skill = 0;
+    if (!in_game() && (g_stick_f != -1 || g_atk)) {  // the game ended under a held pad
+        g_stick_f = -1; g_sx = g_sy = 0.f; g_atk = 0;
         for (int i = 0; i < NBTN; ++i) g_btn[i].finger = 0;
         release_all();
     }
-    if (g_atk || g_skill) {
-        // ATK / SK: the skill straight on the nearest monster, again whenever the hero is free (no cursor)
+    auto_pick_tick();
+    if (g_atk) {
+        // ATK: the skill straight on the nearest monster, again whenever the hero is free (no cursor)
         static u32 last;
         u32 now = SDL_GetTicks();
         if (hero_busy() || now - last < 120) return;
@@ -587,15 +1105,15 @@ void touch_tick(void) {
         u32 t = find_target(&sx, &sy);
         if (t) {
             g_target = t;
-            act(g_atk ? 6 : 0x0D, r32(t), r32(t + 0xC));
+            act(6, r32(t), r32(t + 0xC));
         } else {
-            // nothing near: swing / cast where the hero faces
+            // nothing near: swing where the hero faces
             u32 pl = player();
             float hx, hy;
             if (!pl || !unit_xy(pl, &hx, &hy)) return;
             float sxp = g_dirx * 32.f, syp = g_diry * 16.f;
             float mx = (sxp / 16.f + syp / 8.f) / 2.f, my = (syp / 8.f - sxp / 16.f) / 2.f;
-            act(g_atk ? 5 : 0x0C, (u32)(int)(hx + mx * 1.5f), (u32)(int)(hy + my * 1.5f));
+            act(5, (u32)(int)(hx + mx * 1.5f), (u32)(int)(hy + my * 1.5f));
         }
         return;
     }
@@ -607,13 +1125,16 @@ void touch_tick(void) {
         float dx = g_sx - g_sx0, dy = g_sy - g_sy0, d = sqrtf(dx * dx + dy * dy), r = stick_r();
         if (d < r * 0.2f) return;
         float ux = dx / d, uy = dy / d;
-        int run = d > r * 0.6f;
+        /* Hysteresis: a finger resting near the old 0.6*r threshold flipped run/walk on every
+         * tick and the hero visibly stuttered between the two gaits. Now it must pass 0.62*r
+         * to start running and drop below 0.48*r to walk again. */
+        int run = d > r * (last_run ? 0.48f : 0.62f);
         u32 pl = player();
         float hx, hy;
         if (!pl || !unit_xy(pl, &hx, &hy)) return;
         float left = sqrtf((tx - hx) * (tx - hx) + (ty - hy) * (ty - hy));
         if (getenv("D2WALKLOG")) LOG("stick: hero %.1f,%.1f target %.1f,%.1f left %.1f dot %.2f run %d/%d new %d", hx, hy, tx, ty, left, ux * last_dx + uy * last_dy, run, last_run, g_stick_new);
-        if (g_stick_new == 0 && ux * last_dx + uy * last_dy > 0.94f && run == last_run && left > 3.f) return;
+        if (g_stick_new == 0 && ux * last_dx + uy * last_dy > 0.94f && run == last_run && left > STICK_RENEW) return;
         g_stick_new = 0;
         last_dx = ux; last_dy = uy; last_run = run;
         g_dirx = ux; g_diry = uy;
@@ -622,7 +1143,7 @@ void touch_tick(void) {
         float mx = (sxp / 16.f + syp / 8.f) / 2.f, my = (syp / 8.f - sxp / 16.f) / 2.f;
         float ml = sqrtf(mx * mx + my * my);
         if (ml < 1e-4f) return;
-        for (float reach = 9.f; reach >= 2.f; reach -= 2.f) {  // shorter when the far point is in a wall
+        for (float reach = STICK_REACH; reach >= 1.f; reach -= 1.f) {  // shorter when the far point is in a wall
             tx = hx + mx / ml * reach; ty = hy + my / ml * reach;
             if (walk_to(tx, ty, run)) return;
         }

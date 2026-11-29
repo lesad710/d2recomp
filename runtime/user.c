@@ -142,6 +142,10 @@ void input_mouse(int gx, int gy, int button, int down) {
 }
 void input_key(int vk, int down) {
     extern int g_log_frames;
+    if (vk == 0x1B && down) {
+        extern void touch_release_alt(void);
+        touch_release_alt();  // Esc/Back ends the game's item-label mode too: drop our held ALT
+    }
     if (vk == 0x1B && !down) g_log_frames = 40;  // the frames after Esc (its menu fades in)
     g_keys[vk & 0xFF] = (u8)down;
     u32 lp = down ? 1 : 0xC0000001u;
@@ -242,9 +246,17 @@ static void pump_sdl(void) {
     extern void touch_tick(void);
     extern int touch_enabled(void);
     int touch = touch_enabled();
-    if (touch) touch_tick();
+    extern int pad_event(const SDL_Event*);
+    touch_tick();  // touch pad and gamepad: each checks its own state
     while (SDL_PollEvent(&e)) {
+        if (pad_event(&e)) continue;
         if (touch && touch_event(&e)) continue;
+        /* SDL turns every finger into a synthetic mouse event (which == SDL_TOUCH_MOUSEID). The
+         * touch layer already consumed the finger and sent its own click; forwarding the copy as
+         * well made on-screen buttons "tap through" to the world underneath. */
+        if ((e.type == SDL_MOUSEMOTION && e.motion.which == SDL_TOUCH_MOUSEID) ||
+            ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) &&
+             e.button.which == SDL_TOUCH_MOUSEID)) continue;
         switch (e.type) {
             case SDL_QUIT: post_msg(g_main_hwnd, 0x0010, 0, 0); break;  // WM_CLOSE
             case SDL_MOUSEMOTION:

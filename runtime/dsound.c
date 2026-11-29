@@ -6,6 +6,9 @@
 #include <pthread.h>
 #include <math.h>
 
+extern u32 movie_mix(float* acc, u32 frames);
+extern u32 movie_play_handle(u32 h);
+
 #define DS "dsound.dll"
 #define E_NOINTERFACE 0x80004002u
 #define DSERR_INVALIDPARAM 0x80070057u
@@ -66,6 +69,7 @@ static void mix(void* ud, Uint8* stream, int len) {
         k->pos = fpos * bpf;
     }
     pthread_mutex_unlock(&g_mu);
+    movie_mix(acc, frames);
     for (int i = 0; i < frames * 2; ++i) {
         float v = acc[i] * 32767.f;
         out[i] = (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
@@ -82,6 +86,10 @@ static void audio_open(void) {
     if (!g_dev) LOG("audio: %s", SDL_GetError());
     else SDL_PauseAudioDevice(g_dev, 0);
 }
+
+// Cinematics can start before D2 creates any DirectSound buffer. Open the SDL device up front so
+// movie_mix() has a callback to run in; audio_open() is idempotent and DirectSoundCreate reuses it.
+void movie_audio_open(void) { audio_open(); }
 
 static Buf* buf_of(u32 obj) { u32 i = rd32(obj + 4); return i < MAXBUF && g_buf[i].used ? &g_buf[i] : NULL; }
 
@@ -263,7 +271,12 @@ static void nt_DirectSoundEnumerateA(Cpu* c) {
     RET(0, 2);
 }
 
-// ---- Bink / Smack / IJL stubs: no videos (the game skips them), no JPEG
+// BinkOpen(file_handle, flags): play the BIK synchronously, return a BINK-like guest struct.
+static void nt_BinkOpen(Cpu* c) {
+    RET(movie_play_handle(ARG(0)), 2);
+}
+
+// ---- Smack / IJL stubs: D2 1.13c ships BIK movies only, no JPEG
 static void nt_r0_1(Cpu* c) { RET(0, 1); }
 static void nt_r0_2(Cpu* c) { RET(0, 2); }
 static void nt_r0_3(Cpu* c) { RET(0, 3); }
@@ -281,7 +294,7 @@ NATIVE_TABLE(dsound,
     M(b_Release), M(b_GetCaps), M(b_GetCurrentPosition), M(b_GetFormat), M(b_GetVolume), M(b_GetPan), M(b_GetFrequency),
     M(b_GetStatus), M(b_Initialize), M(b_Lock), M(b_Play), M(b_SetCurrentPosition), M(b_SetFormat), M(b_SetVolume),
     M(b_SetPan), M(b_SetFrequency), M(b_Stop), M(b_Unlock), M(b_Restore),
-    {"binkw32.dll", "_BinkOpen@8", 0, nt_r0_2}, {"binkw32.dll", "_BinkClose@4", 0, nt_r0_1},
+    {"binkw32.dll", "_BinkOpen@8", 0, nt_BinkOpen}, {"binkw32.dll", "_BinkClose@4", 0, nt_r0_1},
     {"binkw32.dll", "_BinkCopyToBuffer@28", 0, nt_r0_7}, {"binkw32.dll", "_BinkDoFrame@4", 0, nt_r0_1},
     {"binkw32.dll", "_BinkNextFrame@4", 0, nt_r0_1}, {"binkw32.dll", "_BinkOpenDirectSound@4", 0, nt_r0_1},
     {"binkw32.dll", "_BinkSetSoundSystem@8", 0, nt_r0_2}, {"binkw32.dll", "_BinkWait@4", 0, nt_r0_1},

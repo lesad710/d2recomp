@@ -12,7 +12,7 @@
 
 static SDL_Window* g_win;
 static SDL_GLContext g_gl;
-static GLuint g_fbo, g_fbtex, g_prog, g_blit, g_vbo, g_vao, g_paltex, g_gammatex, g_lfbtex;
+static GLuint g_fbo, g_fbtex, g_prog, g_blit, g_vbo, g_vao, g_paltex, g_gammatex, g_lfbtex, g_vidtex;
 static GLint u_scale, u_texmode, u_cc, u_cinv, u_ac, u_ainv, u_constc, u_chroma_on, u_chroma, u_pal;
 static GLint ub_tex, ub_gamma, ub_rect;
 static int g_open;
@@ -183,7 +183,8 @@ static void set_gamma_table(const u8* r, const u8* g, const u8* b) {
 
 static void gl_init(void) {
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, "1");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) LOG("SDL_Init: %s", SDL_GetError());
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0)
+        fatal_exit(2, "SDL_Init: %s", SDL_GetError());
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -194,9 +195,9 @@ static void gl_init(void) {
     g_win = SDL_CreateWindow("Diablo II (recompiled)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, g_view.w * 2, g_view.h * 2,
                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
 #endif
-    if (!g_win) LOG("SDL_CreateWindow: %s", SDL_GetError());
+    if (!g_win) fatal_exit(2, "SDL_CreateWindow: %s", SDL_GetError());
     g_gl = SDL_GL_CreateContext(g_win);
-    if (!g_gl) LOG("SDL_GL_CreateContext: %s", SDL_GetError());
+    if (!g_gl) fatal_exit(2, "SDL_GL_CreateContext: %s", SDL_GetError());
     SDL_GL_SetSwapInterval(1);
     LOG("GL: %s / %s", glGetString(GL_RENDERER), glGetString(GL_VERSION));
 #ifdef __ANDROID__
@@ -632,6 +633,58 @@ static void nt__grBufferClear_12(Cpu* c) {
     glClearColor(((k >> 16) & 255) / 255.f, ((k >> 8) & 255) / 255.f, (k & 255) / 255.f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     RET(0, 3);
+}
+
+// Full-screen cinematic blit: upload an RGB frame and present it through the same gamma/blit
+// shader the game uses, letterboxed to preserve the movie's aspect ratio.
+void glide_video_present(const u8* rgb, int w, int h) {
+    if (!g_open || !rgb || w <= 0 || h <= 0) return;
+    SDL_GL_MakeCurrent(g_win, g_gl);
+    // FFmpeg gives top-to-bottom rows; GL's texture origin is bottom-left, so flip on upload.
+    static u8* flip;
+    static size_t flip_sz;
+    int stride = w * 3;
+    size_t need = (size_t)stride * h;
+    if (need > flip_sz) { u8* n = realloc(flip, need); if (!n) return; flip = n; flip_sz = need; }
+    for (int y = 0; y < h; ++y)
+        memcpy(flip + (size_t)(h - 1 - y) * stride, rgb + (size_t)y * stride, stride);
+    if (!g_vidtex) {
+        glGenTextures(1, &g_vidtex);
+        glBindTexture(GL_TEXTURE_2D, g_vidtex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    } else glBindTexture(GL_TEXTURE_2D, g_vidtex);
+    static int cw, ch;
+    if (w != cw || h != ch) { glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, flip); cw = w; ch = h; }
+    else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, flip);
+    int ww, wh;
+    SDL_GL_GetDrawableSize(g_win, &ww, &wh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, ww, wh);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(g_blit);
+    glUniform1i(ub_tex, 0);
+    glUniform1i(ub_gamma, 1);
+    float s = (float)ww / w < (float)wh / h ? (float)ww / w : (float)wh / h;
+    float dw = w * s, dh = h * s;
+    glUniform4f(ub_rect, (ww - dw) / (2.f * ww), (wh - dh) / (2.f * wh), dw / ww, dh / wh);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, g_gammatex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_vidtex);
+    static const float quad[] = {0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1};
+    static Vtx tmp[6];
+    for (int i = 0; i < 6; ++i) { tmp[i].x = quad[2 * i]; tmp[i].y = quad[2 * i + 1]; }
+    glBindVertexArray(g_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tmp, tmp, GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    SDL_GL_SwapWindow(g_win);
 }
 
 static void present(void) {

@@ -1,6 +1,8 @@
 // Recompiled Diablo II runtime: guest memory, PE loading of the original images (data sections come
 // from the player's own DLLs; the code is the recompiled C), the call dispatcher, threads and startup.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "native.h"
 #include "tables.h"
 #include <stdarg.h>
@@ -51,6 +53,24 @@ void logf_(const char* fmt, ...) {
         fflush(g_log);
     }
     pthread_mutex_unlock(&g_log_mu);
+}
+
+/* One-line reason for the launcher: it reads <save dir>/d2recomp.crash on the next start and shows
+ * it instead of letting the game just blink back to the menu. The full log keeps the backtrace. */
+_Noreturn void fatal_exit(int code, const char* fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    LOG("FATAL: %s", line);
+    if (g_savedir[0]) {
+        char path[1200];
+        snprintf(path, sizeof path, "%s/d2recomp.crash", g_savedir);
+        FILE* f = fopen(path, "w");
+        if (f) { fputs(line, f); fputc('\n', f); fclose(f); }
+    }
+    _exit(code);
 }
 
 // ------------------------------------------------------------------ guest addresses
@@ -235,10 +255,9 @@ void host_backtrace(void) {
 
 _Noreturn void unimpl(Cpu* c, u32 at, const char* what) {
     char b[96];
-    LOG("FATAL: %s at %s  eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X",
-        what, where(at, b, sizeof b), c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
     host_backtrace();
-    _exit(3);
+    fatal_exit(3, "%s at %s  eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X",
+        what, where(at, b, sizeof b), c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
 }
 
 _Noreturn void guest_int(Cpu* c, u32 at, int n) {
@@ -398,7 +417,7 @@ static void map_image(const GuestImage* im) {
     snprintf(path, sizeof path, "C:\\D2\\%s", im->file);
     host_path(path, hp, sizeof hp);
     u8* d; size_t n;
-    if (!read_file_host(hp, &d, &n)) { LOG("FATAL: cannot read %s", hp); _exit(2); }
+    if (!read_file_host(hp, &d, &n)) fatal_exit(2, "cannot read %s", hp);
     u32 pe = *(u32*)(d + 0x3C);
     u16 nsec = *(u16*)(d + pe + 6);
     u16 optsz = *(u16*)(d + pe + 20);
@@ -456,7 +475,7 @@ static void resolve_imports(const GuestImage* im) {
         u32 a;
         if (m >= 0) {
             a = module_export(guest_images[m].base, gi->name, gi->ordinal);
-            if (!a) { LOG("FATAL: %s imports missing %s!%s#%u", im->file, gi->dll, gi->name ? gi->name : "", gi->ordinal); _exit(2); }
+            if (!a) fatal_exit(2, "%s imports missing %s!%s#%u", im->file, gi->dll, gi->name ? gi->name : "", gi->ordinal);
         } else {
             a = native_thunk(gi->dll, gi->name, gi->ordinal);
         }
@@ -546,10 +565,13 @@ static void on_fault(int sig, siginfo_t* si, void* uc) {
     u8* a = si->si_addr;
     Cpu* cc = cpu_current();
     if (cc) LOG("thread %d: guest esp=%08X depth %u", cc->thread, cc->r[ESP], cc->depth);
-    if (a >= G && a < G + (1ull << 32)) LOG("FATAL: signal %d, guest address 0x%08X", sig, (u32)(a - G));
-    else LOG("FATAL: signal %d at host %p", sig, a);
+    char why[192];
+    if (a >= G && a < G + (1ull << 32))
+        snprintf(why, sizeof why, "signal %d, guest address 0x%08X", sig, (u32)(a - G));
+    else
+        snprintf(why, sizeof why, "signal %d at host %p", sig, a);
     host_backtrace();
-    _exit(4);
+    fatal_exit(4, "%s", why);
 }
 
 // ------------------------------------------------------------------ startup
@@ -616,8 +638,15 @@ int main(int argc, char** argv) {
     // "--wide" (or D2WIDE=<width>): the 800x600 mode becomes 16:9
     for (int i = 2; i < argc && strcmp(argv[i], "--"); ++i) if (!strcmp(argv[i], "--wide")) g_w800 = 1068;
         else if (!strncmp(argv[i], "--wide=", 7)) { int w = atoi(argv[i] + 7) & ~1; g_w800 = w < 800 ? 800 : w > 1400 ? 1400 : (u32)w; }
+        else if (!strncmp(argv[i], "--padspeed=", 11)) { extern float g_pad_speed; g_pad_speed = (float)atof(argv[i] + 11); }
+        else if (!strncmp(argv[i], "--touch=", 8)) { extern void touch_set_layout(const char*); touch_set_layout(argv[i] + 8); }
+        else if (!strcmp(argv[i], "--autopick")) { extern int g_autopick; g_autopick = 1; }
+    if (getenv("D2AUTOPICK")) { extern int g_autopick; g_autopick = 1; }
     if (getenv("D2WIDE")) g_w800 = (u32)atoi(getenv("D2WIDE"));
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);  // SIGTERM/SIGINT end the process (SDL would turn them into a quit event)
+    /* The phone's fingers are consumed by touch.c and turned into the game's own clicks. SDL's
+     * synthetic mouse copies of those fingers used to click through the on-screen buttons. */
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     map_guest();
     pthread_key_create(&g_cpu_key, NULL);
     // PEB: BeingDebugged = 0, ProcessHeap filled by k32_init

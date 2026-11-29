@@ -36,6 +36,7 @@ void native_register(NativeTable* t);
 // ---- runtime services (main.c)
 void logf_(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) logf_(__VA_ARGS__)
+_Noreturn void fatal_exit(int code, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 u32 native_thunk(const char* dll, const char* name, unsigned ordinal);  // guest address of a native
 u32 call_guest(Cpu* c, u32 fn, int nargs, const u32* args);           // stdcall/cdecl agnostic (esp restored)
 Cpu* cpu_current(void);

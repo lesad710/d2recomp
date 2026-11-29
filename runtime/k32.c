@@ -163,6 +163,12 @@ static FileObj* file_of(u32 h) {
     return o && o->type == H_FILE ? o->p : NULL;
 }
 
+// The movie decoder reads a BIK in place from the fd a Storm-opened file handle wraps.
+int host_handle_fd(u32 h) {
+    FileObj* f = file_of(h);
+    return f ? f->fd : -1;
+}
+
 static void nt_ReadFile(Cpu* c) {
     FileObj* f = file_of(ARG(0));
     u32 buf = ARG(1), n = ARG(2), pread_ = ARG(3);
